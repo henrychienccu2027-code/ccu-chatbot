@@ -1,8 +1,4 @@
-# requirements.txt 檔案內容
-streamlit
-google-genai
-python-dotenv
-st-gsheets-connection
-Pillow
-google-generativeai>=0.8.3
-
+streamlit==1.68.0
+openai==2.54.0
+numpy==2.5.5
+tzdata==2026.6

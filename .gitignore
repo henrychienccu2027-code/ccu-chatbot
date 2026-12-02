@@ -1,0 +1,24 @@
+# Secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# IDE settings
+.idea/
+.vscode/
+
+# Private project context
+PROJECT_CONTEXT.md
+
+# Local RAG cache
+.cache/

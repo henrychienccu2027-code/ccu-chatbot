@@ -1,243 +1,141 @@
-import streamlit as st
-from google import genai
+"""Streamlit UI；知識處理與 OpenAI 呼叫位於 knowledge.py、rag.py。"""
+from datetime import datetime
+from hashlib import sha256
+import logging
 import os
-import glob
-from PIL import Image
-# 引入 time 用於計時效能
-import time
-# 引入 uuid 用於產生唯一 Session ID
-import uuid
-# 引入 timedelta 用來做時間加減
-from datetime import datetime, date, timedelta
-import pandas as pd
-from streamlit_gsheets import GSheetsConnection
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-# ==========================================
-# 1. 頁面設定與 CSS
-# ==========================================
+from openai import OpenAI
+import streamlit as st
+
+from knowledge import CHUNK_VERSION, CHUNK_SIZE, CHUNK_OVERLAP, KNOWLEDGE_FILES, build_index
+from rag import (DEFAULT_EMBEDDING_MODEL, DEFAULT_GENERATION_MODEL, DEFAULT_MIN_SCORE,
+                 DEFAULT_TOP_K, HISTORY_NOTICE, ask, embed_texts)
+
+BASE_DIR = Path(__file__).resolve().parent
+MAX_QUESTIONS = 5  # Session 日期計數，並非身分驗證配額。
+WELCOME = "你好！我是中正大學企業管理研究所（MBA）的 AI 小幫手。關於課程特色、師資或報考資訊，歡迎隨時問我！"
+logger = logging.getLogger(__name__)
+
 st.set_page_config(page_title="中正企研小幫手", layout="wide")
+st.markdown("""
+<style>
+.stApp { background-color: #eff6ff; }
+[data-testid="stHeader"] { background-color: #eff6ff; }
+[data-testid="stMain"] p, [data-testid="stMain"] li { line-height: 1.75; }
+[data-testid="stSidebar"] { background-color: #ffffff; border-right: 1px solid #e5e7eb; }
+.main-header { font-size: 1.8rem; font-weight: 700; color: #1e3a8a !important; margin-bottom: 0.5rem; }
+.sub-header { font-size: 1rem; color: #475569; margin-bottom: 2rem; }
+.stChatMessage { background-color: #ffffff; border: 1px solid #dbe5f1; border-radius: 12px; }
+.sidebar-title { font-size: 1.1rem; font-weight: bold; color: #1e3a8a !important; margin: 10px 0 15px; }
+</style>
+""", unsafe_allow_html=True)
 
-st.markdown(
-    """
-    <style>
-    .stApp { background-color: #eff6ff; }
-    h1, h2, h3, h4, h5, h6, p, li, span, div.stMarkdown, div.stMetricLabel { color: #0d0d0d !important; }
-    [data-testid="stMetricValue"] { color: #1e3a8a !important; font-weight: bold; }
-    a { color: #1e3a8a !important; }
-    [data-testid="stSidebar"] { background-color: #ffffff; border-right: 1px solid #e5e7eb; }
-    [data-testid="stSidebar"] p, [data-testid="stSidebar"] span, [data-testid="stSidebar"] div { color: #374151 !important; }
-    .main-header { font-size: 1.8rem; font-weight: 700; color: #1e3a8a !important; margin-bottom: 0.5rem; }
-    .sub-header { font-size: 1rem; color: #6b7280 !important; margin-bottom: 2rem; }
-    .stChatMessage { background-color: transparent; }
-    .sidebar-title { font-size: 1.1rem; font-weight: bold; color: #1e3a8a !important; margin-bottom: 15px; margin-top: 10px; }
-    .schedule-item { margin-bottom: 12px; font-size: 0.95rem; color: #374151 !important; line-height: 1.4; }
-    .footer-text { font-size: 0.8rem; color: #9ca3af !important; text-align: center; margin-top: 20px; }
-    a img { border: none; }
-    </style>
-    """,
-    unsafe_allow_html=True
-)
 
-# ==========================================
-# 2. 初始化與 API 設定
-# ==========================================
-# A. Gemini API
-if "client" not in st.session_state:
+def setting(name, default=""):
+    value = os.environ.get(name)
+    if value is not None:
+        return value
     try:
-        if "GEMINI_API_KEY" in st.secrets:
-            GEMINI_API_KEY = st.secrets["GEMINI_API_KEY"]
-            st.session_state.client = genai.Client(api_key=GEMINI_API_KEY)
-        else:
-            st.warning("⚠️ 尚未設定 GEMINI_API_KEY")
-            st.stop()
-    except Exception as e:
-        st.error(f"API 初始化失敗: {e}")
-        st.stop()
+        return st.secrets.get(name, default)
+    except FileNotFoundError:
+        return default
 
-if "chat_session" not in st.session_state:
-    st.session_state.chat_session = st.session_state.client.chats.create(model="gemini-flash-lite-latest")
 
-# B. Google Sheets 連線初始化
-try:
-    conn = st.connection("gsheets", type=GSheetsConnection)
-except Exception as e:
-    st.error(f"Google Sheets 連線失敗，請檢查 secrets 設定: {e}")
-    conn = None
+def show_sources(message):
+    if not message.get("sources"):
+        return
+    with st.expander("查看回答來源"):
+        st.caption("可展開比對原文；標示「已引用」的片段是本次回答所列的來源。")
+        for number, source in enumerate(message["sources"], 1):
+            citation = f"S{number}"
+            used = "已引用" if citation in message.get("citations", []) else "參考片段"
+            st.markdown(f"**[{citation}] {source['source']}｜{used}**")
+            st.caption(f"行 {source['line_start']}–{source['line_end']} · {source['year']}")
+            st.text(source["text"])
 
-# 初始化歷史訊息
+
 if "messages" not in st.session_state:
-    st.session_state.messages = []
-    st.session_state.messages.append({
-        "role": "assistant",
-        "content": "你好！我是中正大學企業管理研究所（MBA）的 AI 小幫手。關於課程特色、師資或報考資訊，歡迎隨時問我！"
-    })
-
-# 🔥 初始化 Session ID (用於履歷數據分析：使用者黏著度)
-if "session_id" not in st.session_state:
-    st.session_state.session_id = str(uuid.uuid4())
-
-# ==========================================
-# 3. 每日限制與日期
-# ==========================================
-if "daily_count" not in st.session_state:
+    st.session_state.messages = [{"role": "assistant", "content": WELCOME}]
+today = datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
+if st.session_state.get("last_visit_date") != today:
     st.session_state.daily_count = 0
-if "last_visit_date" not in st.session_state:
-    st.session_state.last_visit_date = str(date.today())
+    st.session_state.last_visit_date = today
 
-current_date = str(date.today())
-if st.session_state.last_visit_date != current_date:
-    st.session_state.daily_count = 0
-    st.session_state.last_visit_date = current_date
-
-MAX_QUESTIONS = 5
-
-# ==========================================
-# 4. 讀取知識庫
-# ==========================================
-KNOWLEDGE_BASE_TEXT = ""
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-knowledge_files = glob.glob(os.path.join(BASE_DIR, "*.TXT"))
-
-if knowledge_files:
-    for file_path in knowledge_files:
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                KNOWLEDGE_BASE_TEXT += f.read() + "\n\n"
-        except Exception:
-            pass
-
-# ==========================================
-# 5. 側邊欄 (純資訊，無登入框)
-# ==========================================
 with st.sidebar:
-    if os.path.exists("ccu_logo.png"):
-        st.image("ccu_logo.png", width=200)
+    if (BASE_DIR / "ccu_logo.png").exists():
+        st.image(str(BASE_DIR / "ccu_logo.png"), width=200)
     else:
         st.markdown("### 🎓 中正企研小幫手")
-
     st.write(" ")
-    col_fb, col_ig, col_empty = st.columns([1, 1, 3])
+    col_fb, col_ig, _ = st.columns([1, 1, 3])
     with col_fb:
-        st.markdown(
-            "[![FB](https://img.icons8.com/color/48/facebook-new.png)](https://www.facebook.com/joinccumba/?locale=zh_TW)")
+        st.markdown("[![FB](https://img.icons8.com/color/48/facebook-new.png)](https://www.facebook.com/joinccumba/?locale=zh_TW)")
     with col_ig:
         st.markdown("[![IG](https://img.icons8.com/color/48/instagram-new.png)](https://www.instagram.com/ccu_mba/)")
-
     st.markdown("---")
-
-    st.markdown('<div class="sidebar-title">📌 2025 企管所考試入學重要資訊</div>', unsafe_allow_html=True)
-    st.markdown("""
-    <div class="schedule-item">⏰ <b>一、報名</b><br>114/12/2 09:00 — 12/15 17:00</div>
-    <div class="schedule-item">🎫 <b>二、筆試准考證下載</b><br>115/2/2 — 2/11</div>
-    <div class="schedule-item">✍️ <b>三、考試時間</b><br>115/2/11</div>
-    <div class="schedule-item">📢 <b>四、放榜日期</b><br>115/3/20</div>
-    <div class="schedule-item">🌐 <b>五、網路報到意願登記</b><br>115/3/26 09:00 — 3/30 17:00</div>
-    <div class="schedule-item">🧾 <b>六、正式報到</b><br>115/4/15 – 4/16</div>
-    """, unsafe_allow_html=True)
-
+    st.markdown('<div class="sidebar-title">📌 系所資訊</div>', unsafe_allow_html=True)
+    st.link_button("中正企管系官方網站", "https://busadm.ccu.edu.tw/")
     st.markdown("---")
-
-    st.caption(f"📅 今日額度: {st.session_state.daily_count}/{MAX_QUESTIONS}")
-
-
-# ==========================================
-# 6. 主畫面
-# ==========================================
+    st.caption(f"📅 今日提問：{st.session_state.daily_count}/{MAX_QUESTIONS}")
+    if st.button("清除對話"):
+        st.session_state.messages = [{"role": "assistant", "content": WELCOME}]
+        st.rerun()
 
 st.markdown('<div class="main-header">中正企研小幫手</div>', unsafe_allow_html=True)
 st.markdown('<div class="sub-header">隨時為您回答問題</div>', unsafe_allow_html=True)
-
+st.info(HISTORY_NOTICE)
 for message in st.session_state.messages:
-    avatar = "🤖" if message["role"] == "assistant" else "👤"
-    with st.chat_message(message["role"], avatar=avatar):
+    with st.chat_message(message["role"], avatar="🤖" if message["role"] == "assistant" else "👤"):
         st.markdown(message["content"])
+        show_sources(message)
 
-user_input = None
-if st.session_state.daily_count < MAX_QUESTIONS:
-    user_input = st.chat_input("請輸入關於中正企研所的問題...")
-else:
-    st.info("🔔 今日提問額度已達上限，歡迎明天再來！")
+try:
+    api_key = setting("OPENAI_API_KEY")
+    generation_model = str(setting("OPENAI_GENERATION_MODEL", DEFAULT_GENERATION_MODEL))
+    embedding_model = str(setting("OPENAI_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL))
+    top_k = int(setting("RAG_TOP_K", DEFAULT_TOP_K))
+    min_score = float(setting("RAG_MIN_SCORE", DEFAULT_MIN_SCORE))
+    if not 1 <= top_k <= 8 or not 0 <= min_score <= 1:
+        raise ValueError("Invalid retrieval settings")
+except Exception as exc:
+    logger.error("Configuration failed (%s)", type(exc).__name__)
+    st.error("設定檔格式無法讀取，請檢查本機或 Streamlit Cloud Secrets。")
+    st.stop()
+if not api_key:
+    st.warning("尚未設定 OPENAI_API_KEY。請在環境變數或 Streamlit Secrets 安全設定，無須在對話中提供金鑰。")
+    st.stop()
 
-if user_input:
+if st.session_state.daily_count >= MAX_QUESTIONS:
+    st.info("🔔 本 Session 今日提問額度已達上限。")
+    st.stop()
+
+question = st.chat_input("請輸入關於中正企研所的問題...", max_chars=2000)
+if question:
     with st.chat_message("user", avatar="👤"):
-        st.markdown(user_input)
-    st.session_state.messages.append({"role": "user", "content": user_input})
-
-    full_prompt = f"""
-    角色設定： 你是國立中正大學企業管理研究所（MBA）的專屬 AI 小幫手。 
-    你的任務是僅回答關於「中正企研所」的課程、師資、考試、報名等資訊。 
-
-    重要規則： 
-    1. 若使用者詢問「金融科技所」、「FinTech」或其他系所，請禮貌回答：「抱歉，我目前僅負責企研所（MBA）的相關諮詢，無法回答其他系所的問題。」 
-    2. 嚴格依據以下知識庫回答，若無資料請建議聯繫系辦。 
-    3. 語氣親切、專業且具鼓勵性。 
-    4. 嚴格依據【知識庫】回答問題。 
-    5. 如果問題涉及本系，但知識庫中沒有答案：「這部分資訊我目前手邊沒有確切資料，建議您直接聯繫系辦確認。」 
-    6. 如果問題與中正大學企管所無關：「抱歉，我不適合回答這個問題。」 
-    7. 條理分明，複雜資訊請使用條列式呈現。 
-    8. 不回答私人問題或閒聊。
-
-        知識庫內容：
-        {KNOWLEDGE_BASE_TEXT}
-
-        使用者問題：{user_input}
-    """
-
+        st.markdown(question)
     try:
-        with st.chat_message("assistant", avatar="🤖"):
-            with st.spinner("請稍後..."):
-                # A. 開始計時 (用於履歷數據分析：系統延遲 Latency)
-                start_time = time.time()
-
-                # B. 呼叫 AI
-                response = st.session_state.chat_session.send_message(full_prompt)
-                ai_reply = response.text
-                st.markdown(ai_reply)
-
-                # C. 結束計時
-                end_time = time.time()
-                duration = round(end_time - start_time, 2)
-
-        st.session_state.messages.append({"role": "assistant", "content": ai_reply})
+        fingerprint = tuple(sha256((BASE_DIR / name).read_bytes()).hexdigest() for name in KNOWLEDGE_FILES)
+        signature = (embedding_model, CHUNK_VERSION, CHUNK_SIZE, CHUNK_OVERLAP, fingerprint)
+        with OpenAI(api_key=api_key, timeout=40.0, max_retries=1) as client:
+            with st.spinner("正在查找資料並整理回答..."):
+                if st.session_state.get("index_signature") != signature:
+                    index = build_index(BASE_DIR, BASE_DIR / ".cache" / "rag", embedding_model,
+                                        lambda texts, model: embed_texts(client, texts, model))
+                    st.session_state.rag_index = index
+                    st.session_state.index_signature = signature
+                answer = ask(client, st.session_state.rag_index, question, st.session_state.messages,
+                             generation_model, embedding_model, top_k, min_score)
+        # 成功後才保存整輪；API 失敗不留下孤立問題或扣除額度。
+        st.session_state.messages.extend([
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer.text,
+             "sources": [hit.to_dict() for hit in answer.hits], "citations": answer.citations},
+        ])
         st.session_state.daily_count += 1
-
-        # 🔥 核心：寫入 Google Sheets (背景執行 - 含完整量化指標)
-        if conn:
-            try:
-                # 1. 讀取現有資料
-                existing_data = conn.read(worksheet="Sheet1", ttl=0)
-
-                # 2. 準備新的一筆資料 (含 Session_ID 與 效能數據)
-                new_entry = pd.DataFrame([{
-                    "Session_ID": st.session_state.session_id,  # 識別單次對話 (重要！)
-                    "時間": (datetime.utcnow() + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S"),
-                    "使用者問題": user_input,
-                    "AI 回答": ai_reply,
-                    "回應秒數": duration,  # 系統效能指標
-                    "問題字數": len(user_input),  # Input Token 成本估算
-                    "回答字數": len(ai_reply)  # Output Token 成本估算
-                }])
-
-                # 3. 合併
-                if existing_data.empty:
-                    updated_data = new_entry
-                else:
-                    updated_data = pd.concat([existing_data, new_entry], ignore_index=True)
-
-                # 4. 更新回 Google Sheets
-                conn.update(worksheet="Sheet1", data=updated_data)
-
-            except Exception as db_e:
-                print(f"資料庫寫入失敗: {db_e}")
-
+    except Exception as exc:
+        logger.error("RAG request failed (%s)", type(exc).__name__)
+        st.error("暫時無法完成回答。請確認 API 金鑰、模型權限、額度、網路及五份知識文件後再試；本次未扣提問額度。")
+    else:
         st.rerun()
-
-    except Exception as e:
-        st.error(f"發生錯誤: {e}")
-
-
-
-
-
-
-
